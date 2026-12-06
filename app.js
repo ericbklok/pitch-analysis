@@ -80,12 +80,17 @@
     audioMode: 'idle',     // 'idle' | 'mic' | 'demo' | 'file'
     useFlats: false,
     a4Ref: 440,
-    noiseGate: 0.010,
+    noiseGate: 0.0025,
+    micBoost: 3.5,
     viewMode: 'both',      // 'both' | 'contour' | 'spectrum'
     sfxEnabled: true,
 
     audioCtx: null,
     analyser: null,
+    pitchAnalyser: null,
+    spectrumAnalyser: null,
+    micGainNode: null,
+    micNodes: [],
     micStream: null,
     micSource: null,
     fileSource: null,
@@ -225,6 +230,8 @@
     canvasSpectrum: document.getElementById('canvas-spectrum'),
     spectrumPeakLabel: document.getElementById('spectrum-peak-label'),
 
+    inputBoost: document.getElementById('input-boost'),
+    boostValLabel: document.getElementById('boost-val-label'),
     inputGate: document.getElementById('input-gate'),
     inputA4: document.getElementById('input-a4'),
     btnAccidental: document.getElementById('btn-accidental-toggle'),
@@ -380,9 +387,17 @@
   // =========================================================================
   function detectPitchYIN(buffer, sampleRate, rmsThreshold) {
     const n = buffer.length;
+
+    // Remove DC offset so quiet signals aren't skewed by mic bias
+    let mean = 0;
+    for (let i = 0; i < n; i++) mean += buffer[i];
+    mean /= n;
+
     let sumSq = 0;
     for (let i = 0; i < n; i++) {
-      sumSq += buffer[i] * buffer[i];
+      const v = buffer[i] - mean;
+      buffer[i] = v;
+      sumSq += v * v;
     }
     const rms = Math.sqrt(sumSq / n);
     if (rms < rmsThreshold) {
@@ -392,11 +407,12 @@
     const half = Math.floor(n / 2);
     const minLag = Math.max(2, Math.floor(sampleRate / 1200));
     const maxLag = Math.min(half - 2, Math.ceil(sampleRate / 65));
+    const winSize = Math.min(half, 1400);
     const yin = new Float32Array(maxLag + 1);
 
     for (let tau = 1; tau <= maxLag; tau++) {
       let sum = 0;
-      for (let i = 0; i < half; i++) {
+      for (let i = 0; i < winSize; i++) {
         const delta = buffer[i] - buffer[i + tau];
         sum += delta * delta;
       }
@@ -410,7 +426,7 @@
       yin[tau] = runningSum === 0 ? 1 : (yin[tau] * tau) / runningSum;
     }
 
-    const threshold = 0.16;
+    const threshold = 0.22;
     let tauEstimate = -1;
     for (let tau = minLag; tau <= maxLag; tau++) {
       if (yin[tau] < threshold) {
@@ -429,7 +445,7 @@
           minIdx = tau;
         }
       }
-      if (minIdx !== -1 && minVal < 0.28) {
+      if (minIdx !== -1 && minVal < 0.36) {
         tauEstimate = minIdx;
       } else {
         return { freq: -1, confidence: 0, rms };
@@ -1261,11 +1277,13 @@
   // Main Real-Time Analysis Loop
   // =========================================================================
   function analysisLoop() {
-    if (state.audioMode === 'idle' || !state.analyser) return;
+    if (state.audioMode === 'idle' || !state.pitchAnalyser) return;
 
-    state.analyser.getFloatTimeDomainData(state.timeBuf);
-    state.analyser.getByteFrequencyData(state.freqBuf);
-    state.lastSpectrumData = state.freqBuf;
+    state.pitchAnalyser.getFloatTimeDomainData(state.timeBuf);
+    if (state.spectrumAnalyser) {
+      state.spectrumAnalyser.getByteFrequencyData(state.freqBuf);
+      state.lastSpectrumData = state.freqBuf;
+    }
 
     const { freq, confidence, rms } = detectPitchYIN(
       state.timeBuf,
@@ -1273,14 +1291,11 @@
       state.noiseGate
     );
 
-    const levelPct = Math.min(100, Math.round(Math.min(1, rms * 7) * 100));
+    const levelPct = Math.min(100, Math.round(Math.min(1, rms * 14) * 100));
     el.inputLevelBar.style.width = `${levelPct}%`;
     el.inputLevelBar.style.backgroundColor = levelPct > 85 ? 'var(--warning)' : 'var(--accent)';
 
-    let voiced = false;
-
-    if (freq > 0 && confidence > 0.65) {
-      voiced = true;
+    if (freq > 0 && confidence > 0.50) {
       state.silenceFrames = 0;
       const midiFloat = freqToMidiFloat(freq);
 
@@ -1306,7 +1321,7 @@
 
       // Chroma accumulation
       const pc = ((nearestMidi % 12) + 12) % 12;
-      const weight = confidence * Math.min(1.5, rms * 15 + 0.3);
+      const weight = confidence * Math.min(1.5, rms * 18 + 0.35);
       state.chromaWeights[pc] += weight;
       state.totalWeight += weight;
 
@@ -1387,9 +1402,20 @@
       state.fileSource = null;
     }
     if (state.micSource) {
-      state.micSource.disconnect();
+      try { state.micSource.disconnect(); } catch (_) {}
       state.micSource = null;
     }
+    if (state.micNodes && state.micNodes.length) {
+      state.micNodes.forEach((node) => {
+        try { node.disconnect(); } catch (_) {}
+      });
+      state.micNodes = [];
+    }
+    state.micGainNode = null;
+    state.pitchAnalyser = null;
+    state.spectrumAnalyser = null;
+    state.analyser = null;
+
     if (state.micStream) {
       state.micStream.getTracks().forEach((t) => t.stop());
       state.micStream = null;
@@ -1427,22 +1453,80 @@
       const ctx = ensureAudioContext();
       let stream;
       try {
+        // Keep autoGainControl ON so gentle hums are boosted, but turn off
+        // noiseSuppression/echoCancellation which can suppress sustained humming.
         stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: true
+          }
         });
       } catch (_) {
         stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       }
 
+      // Ensure AudioContext is actively running after the permission prompt resolves
+      if (ctx.state === 'suspended') {
+        await ctx.resume();
+      }
+
       state.micStream = stream;
       state.micSource = ctx.createMediaStreamSource(stream);
-      state.analyser = ctx.createAnalyser();
-      state.analyser.fftSize = 2048;
-      state.analyser.smoothingTimeConstant = 0.75;
 
-      state.timeBuf = new Float32Array(state.analyser.fftSize);
-      state.freqBuf = new Uint8Array(state.analyser.frequencyBinCount);
-      state.micSource.connect(state.analyser);
+      // Studio mic chain: High-pass (65 Hz) -> Preamp Boost -> Soft Compressor
+      const highpass = ctx.createBiquadFilter();
+      highpass.type = 'highpass';
+      highpass.frequency.value = 65;
+
+      const micGain = ctx.createGain();
+      micGain.gain.value = state.micBoost;
+
+      const compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = -26;
+      compressor.knee.value = 20;
+      compressor.ratio.value = 4;
+      compressor.attack.value = 0.005;
+      compressor.release.value = 0.12;
+
+      // Low-pass (1300 Hz) on pitch branch removes mic hiss so quiet hums lock cleanly
+      const pitchLowpass = ctx.createBiquadFilter();
+      pitchLowpass.type = 'lowpass';
+      pitchLowpass.frequency.value = 1300;
+
+      const pitchAnalyser = ctx.createAnalyser();
+      pitchAnalyser.fftSize = 4096;
+      pitchAnalyser.smoothingTimeConstant = 0.0;
+
+      const spectrumAnalyser = ctx.createAnalyser();
+      spectrumAnalyser.fftSize = 2048;
+      spectrumAnalyser.smoothingTimeConstant = 0.75;
+
+      // Silent sink keeps the live mic graph active across Chrome/Safari without feedback
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+
+      state.micSource.connect(highpass);
+      highpass.connect(micGain);
+      micGain.connect(compressor);
+
+      compressor.connect(spectrumAnalyser);
+      spectrumAnalyser.connect(silentGain);
+
+      compressor.connect(pitchLowpass);
+      pitchLowpass.connect(pitchAnalyser);
+      pitchAnalyser.connect(silentGain);
+
+      silentGain.connect(ctx.destination);
+
+      state.micGainNode = micGain;
+      state.pitchAnalyser = pitchAnalyser;
+      state.spectrumAnalyser = spectrumAnalyser;
+      state.analyser = pitchAnalyser;
+      state.micNodes = [highpass, micGain, compressor, pitchLowpass, pitchAnalyser, spectrumAnalyser, silentGain];
+
+      state.timeBuf = new Float32Array(pitchAnalyser.fftSize);
+      state.freqBuf = new Uint8Array(spectrumAnalyser.frequencyBinCount);
 
       state.audioMode = 'mic';
       el.liveLed.className = 'led-dot live';
@@ -1468,19 +1552,27 @@
 
     try {
       const ctx = ensureAudioContext();
+      if (ctx.state === 'suspended') await ctx.resume();
       el.liveStatusText.textContent = 'Decoding…';
       const arrayBuf = await file.arrayBuffer();
       const audioBuf = await ctx.decodeAudioData(arrayBuf);
 
-      state.analyser = ctx.createAnalyser();
-      state.analyser.fftSize = 2048;
-      state.analyser.smoothingTimeConstant = 0.75;
-      state.timeBuf = new Float32Array(state.analyser.fftSize);
-      state.freqBuf = new Uint8Array(state.analyser.frequencyBinCount);
+      const pitchAnalyser = ctx.createAnalyser();
+      pitchAnalyser.fftSize = 4096;
+      const spectrumAnalyser = ctx.createAnalyser();
+      spectrumAnalyser.fftSize = 2048;
+      spectrumAnalyser.smoothingTimeConstant = 0.75;
+
+      state.pitchAnalyser = pitchAnalyser;
+      state.spectrumAnalyser = spectrumAnalyser;
+      state.analyser = pitchAnalyser;
+      state.timeBuf = new Float32Array(pitchAnalyser.fftSize);
+      state.freqBuf = new Uint8Array(spectrumAnalyser.frequencyBinCount);
 
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
-      src.connect(state.analyser);
+      src.connect(pitchAnalyser);
+      src.connect(spectrumAnalyser);
       src.connect(ctx.destination);
       src.onended = () => {
         if (state.audioMode === 'file') {
@@ -1510,11 +1602,17 @@
     if (state.appMode === 'studio') resetKeyData();
 
     const ctx = ensureAudioContext();
-    state.analyser = ctx.createAnalyser();
-    state.analyser.fftSize = 2048;
-    state.analyser.smoothingTimeConstant = 0.75;
-    state.timeBuf = new Float32Array(state.analyser.fftSize);
-    state.freqBuf = new Uint8Array(state.analyser.frequencyBinCount);
+    const pitchAnalyser = ctx.createAnalyser();
+    pitchAnalyser.fftSize = 4096;
+    const spectrumAnalyser = ctx.createAnalyser();
+    spectrumAnalyser.fftSize = 2048;
+    spectrumAnalyser.smoothingTimeConstant = 0.75;
+
+    state.pitchAnalyser = pitchAnalyser;
+    state.spectrumAnalyser = spectrumAnalyser;
+    state.analyser = pitchAnalyser;
+    state.timeBuf = new Float32Array(pitchAnalyser.fftSize);
+    state.freqBuf = new Uint8Array(spectrumAnalyser.frequencyBinCount);
 
     const osc = ctx.createOscillator();
     const harmOsc = ctx.createOscillator();
@@ -1545,7 +1643,8 @@
     harmGain.connect(lowpass);
 
     lowpass.connect(masterGain);
-    masterGain.connect(state.analyser);
+    masterGain.connect(pitchAnalyser);
+    masterGain.connect(spectrumAnalyser);
     masterGain.connect(ctx.destination);
 
     osc.start();
@@ -1708,8 +1807,18 @@
     drawAllCanvases();
   });
 
+  el.inputBoost.addEventListener('input', (e) => {
+    const val = Number(e.target.value) / 10;
+    state.micBoost = val;
+    if (el.boostValLabel) el.boostValLabel.textContent = `${val.toFixed(1)}x`;
+    if (state.micGainNode && state.audioCtx) {
+      state.micGainNode.gain.setTargetAtTime(val, state.audioCtx.currentTime, 0.02);
+    }
+  });
+
   el.inputGate.addEventListener('input', (e) => {
-    state.noiseGate = Number(e.target.value) / 1000;
+    // Smooth sensitive range: 1 -> 0.0006 (whisper), 4 -> 0.0024 (default), 50 -> 0.030 (loud room)
+    state.noiseGate = Number(e.target.value) * 0.0006;
   });
 
   el.inputA4.addEventListener('change', (e) => {
