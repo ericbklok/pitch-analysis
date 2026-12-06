@@ -261,12 +261,19 @@
           </div>
 
           <div class="settings-inline">
+            <label class="setting-item" title="Pitch detection engine: Hybrid DSP (instant, 60fps) or Neural AI CREPE (deep learning)">
+              <span>Engine</span>
+              <select id="select-pitch-engine" class="setting-select" aria-label="Pitch detection engine">
+                <option value="hybrid" selected>Hybrid DSP</option>
+                <option value="neural">Neural AI (CREPE)</option>
+              </select>
+            </label>
             <label class="setting-item" title="Boost quiet humming without clipping">
-              <span>Mic Boost</span>
+              <span>Boost</span>
               <input id="input-boost" type="range" min="10" max="80" value="35">
               <span id="boost-val-label" class="mono" style="min-width: 28px;">3.5x</span>
             </label>
-            <label class="setting-item" title="Minimum volume to detect pitch (lower = more sensitive)">
+            <label class="setting-item" title="Noise gate floor (auto-adapts to room noise; lower = more sensitive)">
               <span>Gate</span>
               <input id="input-gate" type="range" min="1" max="50" value="4">
             </label>

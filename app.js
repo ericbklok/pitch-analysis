@@ -80,8 +80,9 @@
     audioMode: 'idle',     // 'idle' | 'mic' | 'demo' | 'file'
     useFlats: false,
     a4Ref: 440,
-    noiseGate: 0.0025,
+    noiseGate: 0.0024,
     micBoost: 3.5,
+    pitchEngine: 'hybrid', // 'hybrid' | 'neural'
     viewMode: 'both',      // 'both' | 'contour' | 'spectrum'
     sfxEnabled: true,
 
@@ -97,6 +98,23 @@
     rafId: null,
     timeBuf: null,
     freqBuf: null,
+    floatFreqBuf: null,
+
+    // Adaptive noise floor & temporal continuity tracker
+    noiseFloorRms: 0.0012,
+    prevTrackedMidi: null,
+    prevTrackedAge: 99,
+    pendingOctaveMidi: null,
+    pendingOctaveFrames: 0,
+
+    // Neural AI (CREPE) pitch model state
+    neural: {
+      status: 'idle', // 'idle' | 'loading' | 'ready' | 'error'
+      model: null,
+      lastInferMs: 0,
+      lastFreq: -1,
+      lastConf: 0
+    },
 
     // Demo synth
     demoTimer: null,
@@ -230,6 +248,7 @@
     canvasSpectrum: document.getElementById('canvas-spectrum'),
     spectrumPeakLabel: document.getElementById('spectrum-peak-label'),
 
+    selectPitchEngine: document.getElementById('select-pitch-engine'),
     inputBoost: document.getElementById('input-boost'),
     boostValLabel: document.getElementById('boost-val-label'),
     inputGate: document.getElementById('input-gate'),
@@ -383,12 +402,87 @@
   }
 
   // =========================================================================
-  // YIN Pitch Detection Algorithm
+  // Hybrid Vocal Pitch Engine
+  // Combines:
+  //   1. Adaptive noise floor & harmonicity-aware soft gating
+  //   2. Multi-candidate YIN periodicity (top local minima + parabolic interp)
+  //   3. Harmonic Sum Spectrum + Subharmonic-to-Harmonic Valley Penalty (SHR)
+  //   4. pYIN-style temporal continuity & octave-jump hysteresis
   // =========================================================================
-  function detectPitchYIN(buffer, sampleRate, rmsThreshold) {
+  function buildSpectralEvaluator(floatFreqBuf, sampleRate) {
+    if (!floatFreqBuf || !floatFreqBuf.length) return null;
+    const binHz = sampleRate / (floatFreqBuf.length * 2);
+    const minBin = Math.max(1, Math.floor(65 / binHz));
+    const maxBin = Math.min(floatFreqBuf.length - 1, Math.ceil(2600 / binHz));
+
+    // Estimate local spectral noise floor via trimmed mean of dB bins
+    let sumDb = 0;
+    let count = 0;
+    for (let i = minBin; i <= maxBin; i++) {
+      const v = floatFreqBuf[i];
+      if (Number.isFinite(v) && v > -140) {
+        sumDb += v;
+        count++;
+      }
+    }
+    const floorDb = count > 0 ? (sumDb / count) + 2.5 : -95;
+
+    function magAt(freq) {
+      const idx = freq / binHz;
+      if (idx < 1 || idx >= floatFreqBuf.length - 1) return 0;
+      const i0 = Math.floor(idx);
+      const frac = idx - i0;
+      const db = floatFreqBuf[i0] * (1 - frac) + floatFreqBuf[i0 + 1] * frac;
+      if (!Number.isFinite(db)) return 0;
+      return Math.max(0, db - floorDb);
+    }
+
+    // Harmonic Sum minus inharmonic half-step valleys (Subharmonic-to-Harmonic Ratio)
+    function harmonicScore(freq) {
+      if (freq < 65 || freq > 1100) return 0;
+      const m1 = magAt(freq);
+      const m2 = magAt(freq * 2);
+      const m3 = magAt(freq * 3);
+      const m4 = magAt(freq * 4);
+      const m5 = magAt(freq * 5);
+
+      // Reject phantom octave-down subharmonics where both odd harmonics (f and 3f) are empty
+      if (m1 < 2.5 && m3 < 2.5) return 0;
+
+      const peakSum = 1.0 * m1 + 0.85 * m2 + 0.65 * m3 + 0.45 * m4 + 0.30 * m5;
+      const valleySum = 0.85 * magAt(freq * 1.5) + 0.65 * magAt(freq * 2.5) + 0.45 * magAt(freq * 3.5);
+      const net = peakSum - 0.82 * valleySum;
+      return Math.max(0, Math.min(1, net / 44));
+    }
+
+    // Scan vocal range (75-900 Hz) in 1/3-semitone steps to find top HPS candidates
+    function topSpectralCandidates() {
+      const peaks = [];
+      let prevScore = 0;
+      let currScore = 0;
+      let currFreq = 75;
+      const stepRatio = Math.pow(2, 1 / 36); // 1/3 semitone
+
+      for (let f = 75; f <= 920; f *= stepRatio) {
+        const nextScore = harmonicScore(f);
+        if (currScore > 0.24 && currScore > prevScore && currScore >= nextScore) {
+          peaks.push({ freq: currFreq, hScore: currScore });
+        }
+        prevScore = currScore;
+        currScore = nextScore;
+        currFreq = f;
+      }
+      peaks.sort((a, b) => b.hScore - a.hScore);
+      return peaks.slice(0, 2);
+    }
+
+    return { harmonicScore, topSpectralCandidates };
+  }
+
+  function detectPitchHybrid(buffer, floatFreqBuf, sampleRate) {
     const n = buffer.length;
 
-    // Remove DC offset so quiet signals aren't skewed by mic bias
+    // 1. DC removal & RMS
     let mean = 0;
     for (let i = 0; i < n; i++) mean += buffer[i];
     mean /= n;
@@ -400,12 +494,20 @@
       sumSq += v * v;
     }
     const rms = Math.sqrt(sumSq / n);
-    if (rms < rmsThreshold) {
+
+    // 2. Adaptive noise floor soft gate
+    const softGate = Math.max(state.noiseGate * 0.55, state.noiseFloorRms * 1.18);
+    const hardGate = Math.max(state.noiseGate, state.noiseFloorRms * 1.45);
+    if (rms < softGate) {
+      // Quiet ambient frame: gently adapt room noise floor
+      state.noiseFloorRms = Math.max(0.0004, Math.min(0.025, state.noiseFloorRms * 0.94 + rms * 0.06));
+      state.prevTrackedAge++;
       return { freq: -1, confidence: 0, rms };
     }
 
+    // 3. YIN difference & CMNDF over vocal range (65 Hz - 1100 Hz)
     const half = Math.floor(n / 2);
-    const minLag = Math.max(2, Math.floor(sampleRate / 1200));
+    const minLag = Math.max(2, Math.floor(sampleRate / 1100));
     const maxLag = Math.min(half - 2, Math.ceil(sampleRate / 65));
     const winSize = Math.min(half, 1400);
     const yin = new Float32Array(maxLag + 1);
@@ -426,49 +528,255 @@
       yin[tau] = runningSum === 0 ? 1 : (yin[tau] * tau) / runningSum;
     }
 
-    const threshold = 0.22;
-    let tauEstimate = -1;
-    for (let tau = minLag; tau <= maxLag; tau++) {
-      if (yin[tau] < threshold) {
-        while (tau + 1 <= maxLag && yin[tau + 1] < yin[tau]) tau++;
-        tauEstimate = tau;
-        break;
+    // 4. Collect multi-candidate YIN local minima (top 6 dips < 0.42)
+    const candidates = [];
+    for (let tau = minLag + 1; tau < maxLag; tau++) {
+      const v = yin[tau];
+      if (v < 0.42 && v <= yin[tau - 1] && v < yin[tau + 1]) {
+        const s0 = yin[tau - 1];
+        const s1 = v;
+        const s2 = yin[tau + 1];
+        const denom = 2 * (2 * s1 - s2 - s0);
+        const betterTau = Math.abs(denom) > 1e-9 ? tau + (s2 - s0) / denom : tau;
+        const f = sampleRate / betterTau;
+        if (f >= 65 && f <= 1100) {
+          candidates.push({ freq: f, periodicity: Math.max(0, 1 - s1), hScore: 0 });
+        }
+      }
+    }
+    candidates.sort((a, b) => b.periodicity - a.periodicity);
+    const pool = candidates.slice(0, 6);
+
+    // 5. Evaluate Harmonic Sum Spectrum & add top spectral peaks (handles missing fundamental!)
+    const spec = buildSpectralEvaluator(floatFreqBuf, sampleRate);
+    if (spec) {
+      pool.forEach((c) => {
+        c.hScore = spec.harmonicScore(c.freq);
+      });
+      const specPeaks = spec.topSpectralCandidates();
+      specPeaks.forEach((sp) => {
+        const dup = pool.some((c) => Math.abs(c.freq - sp.freq) / sp.freq < 0.03);
+        if (!dup) {
+          const tau = Math.round(sampleRate / sp.freq);
+          const periodicity = (tau >= minLag && tau <= maxLag) ? Math.max(0, 1 - yin[tau]) : 0.4;
+          pool.push({ freq: sp.freq, periodicity, hScore: sp.hScore });
+        }
+      });
+    }
+
+    if (pool.length === 0) {
+      state.noiseFloorRms = Math.max(0.0004, Math.min(0.025, state.noiseFloorRms * 0.96 + rms * 0.04));
+      state.prevTrackedAge++;
+      return { freq: -1, confidence: 0, rms };
+    }
+
+    // 6. Score candidates with pYIN-style temporal continuity
+    const hasPrev = state.prevTrackedMidi !== null && state.prevTrackedAge <= 10;
+    let best = null;
+    let bestScore = -1;
+
+    for (let i = 0; i < pool.length; i++) {
+      const c = pool[i];
+      const hWeight = spec ? 0.38 : 0.0;
+      const pWeight = spec ? 0.50 : 0.88;
+      let score = pWeight * c.periodicity + hWeight * c.hScore;
+
+      if (hasPrev) {
+        const dist = Math.abs(freqToMidiFloat(c.freq) - state.prevTrackedMidi);
+        if (dist <= 1.6) score += 0.22;        // natural vibrato / sustained note
+        else if (dist <= 4.0) score += 0.08;   // melodic step
+        else if (Math.abs(dist - 12) <= 1.3) score -= 0.20; // penalize sudden octave jump
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        best = c;
       }
     }
 
-    if (tauEstimate === -1) {
-      let minVal = 1;
-      let minIdx = -1;
-      for (let tau = minLag; tau <= maxLag; tau++) {
-        if (yin[tau] < minVal) {
-          minVal = yin[tau];
-          minIdx = tau;
-        }
-      }
-      if (minIdx !== -1 && minVal < 0.36) {
-        tauEstimate = minIdx;
-      } else {
+    const combinedConf = Math.max(0, Math.min(1, spec ? (0.6 * best.periodicity + 0.4 * best.hScore) : best.periodicity));
+
+    // Harmonicity-aware soft gate: whisper-quiet hums pass only if clearly harmonic & periodic
+    if (rms < hardGate) {
+      const strongHarmonic = best.periodicity > 0.66 && (!spec || best.hScore > 0.24);
+      if (!strongHarmonic) {
+        state.noiseFloorRms = Math.max(0.0004, Math.min(0.025, state.noiseFloorRms * 0.96 + rms * 0.04));
+        state.prevTrackedAge++;
         return { freq: -1, confidence: 0, rms };
       }
     }
 
-    let betterTau = tauEstimate;
-    if (tauEstimate > 1 && tauEstimate < maxLag) {
-      const s0 = yin[tauEstimate - 1];
-      const s1 = yin[tauEstimate];
-      const s2 = yin[tauEstimate + 1];
-      const denom = 2 * (2 * s1 - s2 - s0);
-      if (Math.abs(denom) > 1e-9) {
-        betterTau = tauEstimate + (s2 - s0) / denom;
+    if (combinedConf < 0.48) {
+      state.prevTrackedAge++;
+      return { freq: -1, confidence: combinedConf, rms };
+    }
+
+    // 7. Octave-jump hysteresis: require 3 consecutive frames before committing an exact octave leap
+    const candMidi = freqToMidiFloat(best.freq);
+    if (hasPrev && Math.abs(Math.abs(candMidi - state.prevTrackedMidi) - 12) <= 1.3) {
+      if (state.pendingOctaveMidi !== null && Math.abs(candMidi - state.pendingOctaveMidi) < 1.5) {
+        state.pendingOctaveFrames++;
+      } else {
+        state.pendingOctaveMidi = candMidi;
+        state.pendingOctaveFrames = 1;
+      }
+      if (state.pendingOctaveFrames < 3) {
+        // Hold previous octave smoothly while verifying
+        const heldFreq = midiToFreq(state.prevTrackedMidi);
+        state.prevTrackedAge++;
+        return { freq: heldFreq, confidence: combinedConf, rms };
+      }
+    } else {
+      state.pendingOctaveFrames = 0;
+      state.pendingOctaveMidi = null;
+    }
+
+    state.prevTrackedMidi = candMidi;
+    state.prevTrackedAge = 0;
+    return { freq: best.freq, confidence: combinedConf, rms };
+  }
+
+  // =========================================================================
+  // Neural AI Pitch Engine (CREPE via TensorFlow.js, loaded on-demand)
+  // =========================================================================
+  function loadScriptOnce(src) {
+    return new Promise((resolve, reject) => {
+      if (document.querySelector(`script[src="${src}"]`)) {
+        resolve();
+        return;
+      }
+      const s = document.createElement('script');
+      s.src = src;
+      s.async = true;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error(`Failed to load ${src}`));
+      document.head.appendChild(s);
+    });
+  }
+
+  async function ensureNeuralCrepeLoaded() {
+    if (state.neural.status === 'ready' && state.neural.model) return true;
+    if (state.neural.status === 'loading') return false;
+
+    state.neural.status = 'loading';
+    showBanner('Loading Neural AI pitch model (CREPE ~2 MB)… Using Hybrid DSP until ready.');
+
+    try {
+      if (typeof window.tf === 'undefined') {
+        await loadScriptOnce('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js');
+      }
+      const modelUrl = 'https://cdn.jsdelivr.net/gh/ml5js/ml5-data-and-models/models/pitch-detection/crepe/model.json';
+      const model = await window.tf.loadLayersModel(modelUrl);
+      // Warm up with a zero tensor
+      window.tf.tidy(() => {
+        const zero = window.tf.zeros([1, 1024]);
+        model.predict(zero);
+      });
+      state.neural.model = model;
+      state.neural.status = 'ready';
+      hideBanner();
+      return true;
+    } catch (err) {
+      state.neural.status = 'error';
+      state.pitchEngine = 'hybrid';
+      if (el.selectPitchEngine) el.selectPitchEngine.value = 'hybrid';
+      showBanner('Could not load Neural AI model (check internet connection). Staying on Hybrid DSP.');
+      return false;
+    }
+  }
+
+  function detectPitchNeural(buffer, sampleRate) {
+    const n = buffer.length;
+    let sumSq = 0;
+    for (let i = 0; i < n; i++) sumSq += buffer[i] * buffer[i];
+    const rms = Math.sqrt(sumSq / n);
+
+    const softGate = Math.max(state.noiseGate * 0.55, state.noiseFloorRms * 1.18);
+    if (rms < softGate) {
+      state.noiseFloorRms = Math.max(0.0004, Math.min(0.025, state.noiseFloorRms * 0.94 + rms * 0.06));
+      state.neural.lastFreq = -1;
+      state.neural.lastConf = 0;
+      return { freq: -1, confidence: 0, rms };
+    }
+
+    // Throttle TF.js inference to ~18 Hz so UI & canvas stay silky 60 fps
+    const now = performance.now();
+    if (now - state.neural.lastInferMs < 55) {
+      return { freq: state.neural.lastFreq, confidence: state.neural.lastConf, rms };
+    }
+    state.neural.lastInferMs = now;
+
+    // Resample most recent audio to 1024 samples @ 16 kHz for CREPE
+    const targetLen = 1024;
+    const ratio = sampleRate / 16000;
+    const srcSpan = Math.min(n - 1, Math.floor(targetLen * ratio));
+    const startIdx = Math.max(0, n - 1 - srcSpan);
+    const frame = new Float32Array(targetLen);
+
+    let fMean = 0;
+    for (let i = 0; i < targetLen; i++) {
+      const pos = startIdx + i * ratio;
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      const s = idx + 1 < n ? buffer[idx] * (1 - frac) + buffer[idx + 1] * frac : buffer[n - 1];
+      frame[i] = s;
+      fMean += s;
+    }
+    fMean /= targetLen;
+
+    let fVar = 0;
+    for (let i = 0; i < targetLen; i++) {
+      frame[i] -= fMean;
+      fVar += frame[i] * frame[i];
+    }
+    const fStd = Math.sqrt(fVar / targetLen);
+    if (fStd > 1e-6) {
+      for (let i = 0; i < targetLen; i++) frame[i] /= fStd;
+    }
+
+    const activations = window.tf.tidy(() => {
+      const input = window.tf.tensor2d(frame, [1, targetLen]);
+      const output = state.neural.model.predict(input);
+      return output.dataSync();
+    });
+
+    // Find peak bin in 360-bin CREPE output + local 9-bin weighted average
+    let maxIdx = 0;
+    let maxVal = -1;
+    for (let i = 0; i < activations.length; i++) {
+      if (activations[i] > maxVal) {
+        maxVal = activations[i];
+        maxIdx = i;
       }
     }
 
-    const freq = sampleRate / betterTau;
-    const confidence = Math.max(0, Math.min(1, 1 - yin[tauEstimate]));
-    if (freq < 65 || freq > 1250) {
+    if (maxVal < 0.45) {
+      state.neural.lastFreq = -1;
+      state.neural.lastConf = maxVal;
+      return { freq: -1, confidence: maxVal, rms };
+    }
+
+    const lo = Math.max(0, maxIdx - 4);
+    const hi = Math.min(activations.length - 1, maxIdx + 4);
+    let weightedSum = 0;
+    let weightTotal = 0;
+    for (let i = lo; i <= hi; i++) {
+      const cent = 1997.3794084376191 + i * 20;
+      weightedSum += activations[i] * cent;
+      weightTotal += activations[i];
+    }
+    const avgCent = weightTotal > 0 ? weightedSum / weightTotal : (1997.3794084376191 + maxIdx * 20);
+    const freq = 10 * Math.pow(2, avgCent / 1200);
+
+    if (freq < 65 || freq > 1200) {
+      state.neural.lastFreq = -1;
+      state.neural.lastConf = 0;
       return { freq: -1, confidence: 0, rms };
     }
-    return { freq, confidence, rms };
+
+    state.neural.lastFreq = freq;
+    state.neural.lastConf = maxVal;
+    return { freq, confidence: maxVal, rms };
   }
 
   // =========================================================================
@@ -1282,20 +1590,22 @@
     state.pitchAnalyser.getFloatTimeDomainData(state.timeBuf);
     if (state.spectrumAnalyser) {
       state.spectrumAnalyser.getByteFrequencyData(state.freqBuf);
+      if (state.floatFreqBuf) {
+        state.spectrumAnalyser.getFloatFrequencyData(state.floatFreqBuf);
+      }
       state.lastSpectrumData = state.freqBuf;
     }
 
-    const { freq, confidence, rms } = detectPitchYIN(
-      state.timeBuf,
-      state.audioCtx.sampleRate,
-      state.noiseGate
-    );
+    const useNeural = state.pitchEngine === 'neural' && state.neural.status === 'ready' && state.neural.model;
+    const { freq, confidence, rms } = useNeural
+      ? detectPitchNeural(state.timeBuf, state.audioCtx.sampleRate)
+      : detectPitchHybrid(state.timeBuf, state.floatFreqBuf, state.audioCtx.sampleRate);
 
     const levelPct = Math.min(100, Math.round(Math.min(1, rms * 14) * 100));
     el.inputLevelBar.style.width = `${levelPct}%`;
     el.inputLevelBar.style.backgroundColor = levelPct > 85 ? 'var(--warning)' : 'var(--accent)';
 
-    if (freq > 0 && confidence > 0.50) {
+    if (freq > 0 && confidence > 0.45) {
       state.silenceFrames = 0;
       const midiFloat = freqToMidiFloat(freq);
 
@@ -1474,10 +1784,11 @@
       state.micStream = stream;
       state.micSource = ctx.createMediaStreamSource(stream);
 
-      // Studio mic chain: High-pass (65 Hz) -> Preamp Boost -> Soft Compressor
+      // Studio vocal chain: High-pass (75 Hz) -> Preamp Boost -> Soft Compressor
       const highpass = ctx.createBiquadFilter();
       highpass.type = 'highpass';
-      highpass.frequency.value = 65;
+      highpass.frequency.value = 75;
+      highpass.Q.value = 0.7;
 
       const micGain = ctx.createGain();
       micGain.gain.value = state.micBoost;
@@ -1489,18 +1800,20 @@
       compressor.attack.value = 0.005;
       compressor.release.value = 0.12;
 
-      // Low-pass (1300 Hz) on pitch branch removes mic hiss so quiet hums lock cleanly
+      // Tighter vocal low-pass (1100 Hz) on pitch branch removes mic hiss & sibilance
       const pitchLowpass = ctx.createBiquadFilter();
       pitchLowpass.type = 'lowpass';
-      pitchLowpass.frequency.value = 1300;
+      pitchLowpass.frequency.value = 1100;
+      pitchLowpass.Q.value = 0.7;
 
       const pitchAnalyser = ctx.createAnalyser();
       pitchAnalyser.fftSize = 4096;
       pitchAnalyser.smoothingTimeConstant = 0.0;
 
+      // 8192-point Blackman-windowed FFT (~5.86 Hz/bin at 48 kHz) for razor-sharp Harmonic Sum
       const spectrumAnalyser = ctx.createAnalyser();
-      spectrumAnalyser.fftSize = 2048;
-      spectrumAnalyser.smoothingTimeConstant = 0.75;
+      spectrumAnalyser.fftSize = 8192;
+      spectrumAnalyser.smoothingTimeConstant = 0.65;
 
       // Silent sink keeps the live mic graph active across Chrome/Safari without feedback
       const silentGain = ctx.createGain();
@@ -1527,6 +1840,10 @@
 
       state.timeBuf = new Float32Array(pitchAnalyser.fftSize);
       state.freqBuf = new Uint8Array(spectrumAnalyser.frequencyBinCount);
+      state.floatFreqBuf = new Float32Array(spectrumAnalyser.frequencyBinCount);
+      state.noiseFloorRms = 0.0012;
+      state.prevTrackedMidi = null;
+      state.prevTrackedAge = 99;
 
       state.audioMode = 'mic';
       el.liveLed.className = 'led-dot live';
@@ -1560,14 +1877,17 @@
       const pitchAnalyser = ctx.createAnalyser();
       pitchAnalyser.fftSize = 4096;
       const spectrumAnalyser = ctx.createAnalyser();
-      spectrumAnalyser.fftSize = 2048;
-      spectrumAnalyser.smoothingTimeConstant = 0.75;
+      spectrumAnalyser.fftSize = 8192;
+      spectrumAnalyser.smoothingTimeConstant = 0.65;
 
       state.pitchAnalyser = pitchAnalyser;
       state.spectrumAnalyser = spectrumAnalyser;
       state.analyser = pitchAnalyser;
       state.timeBuf = new Float32Array(pitchAnalyser.fftSize);
       state.freqBuf = new Uint8Array(spectrumAnalyser.frequencyBinCount);
+      state.floatFreqBuf = new Float32Array(spectrumAnalyser.frequencyBinCount);
+      state.prevTrackedMidi = null;
+      state.prevTrackedAge = 99;
 
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
@@ -1605,14 +1925,17 @@
     const pitchAnalyser = ctx.createAnalyser();
     pitchAnalyser.fftSize = 4096;
     const spectrumAnalyser = ctx.createAnalyser();
-    spectrumAnalyser.fftSize = 2048;
-    spectrumAnalyser.smoothingTimeConstant = 0.75;
+    spectrumAnalyser.fftSize = 8192;
+    spectrumAnalyser.smoothingTimeConstant = 0.65;
 
     state.pitchAnalyser = pitchAnalyser;
     state.spectrumAnalyser = spectrumAnalyser;
     state.analyser = pitchAnalyser;
     state.timeBuf = new Float32Array(pitchAnalyser.fftSize);
     state.freqBuf = new Uint8Array(spectrumAnalyser.frequencyBinCount);
+    state.floatFreqBuf = new Float32Array(spectrumAnalyser.frequencyBinCount);
+    state.prevTrackedMidi = null;
+    state.prevTrackedAge = 99;
 
     const osc = ctx.createOscillator();
     const harmOsc = ctx.createOscillator();
@@ -1805,6 +2128,18 @@
     updateSessionStatsUI();
     updatePianoLabelsAndHighlights();
     drawAllCanvases();
+  });
+
+  el.selectPitchEngine.addEventListener('change', (e) => {
+    const engine = e.target.value;
+    state.pitchEngine = engine;
+    state.prevTrackedMidi = null;
+    state.prevTrackedAge = 99;
+    if (engine === 'neural') {
+      ensureNeuralCrepeLoaded();
+    } else {
+      hideBanner();
+    }
   });
 
   el.inputBoost.addEventListener('input', (e) => {
